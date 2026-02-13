@@ -1,0 +1,14 @@
+{
+  "name": "account-dashboard",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "concurrently \"cd backend && uvicorn app.main:app --reload --host 0.0.0.0 --port 8000\" \"npm --prefix frontend run dev\"",
+    "test": "cd backend && pytest && npm --prefix ../frontend run test",
+    "lint": "cd backend && ruff check . && npm --prefix ../frontend run lint",
+    "dev:docker": "docker compose up --build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

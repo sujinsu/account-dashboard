@@ -1,11 +1,9 @@
-version: "3.9"
-
 services:
   postgres:
-    image: postgres:16-alpine
-    container_name: account-dashboard-postgres
+    image: pgvector/pgvector:pg16
+    container_name: insightflow-postgres
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-account_dashboard}
+      POSTGRES_DB: ${POSTGRES_DB:-insightflow}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
@@ -15,7 +13,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: account-dashboard-redis
+    container_name: insightflow-redis
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
@@ -24,30 +22,42 @@ services:
   backend:
     build:
       context: ./backend
-    container_name: account-dashboard-backend
+    container_name: insightflow-backend
     environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-account_dashboard}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-insightflow}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me}
-      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
-      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-60}
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     depends_on:
       - postgres
       - redis
+      - ollama
     volumes:
       - ./backend:/app
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
+  worker:
+    build:
+      context: ./backend
+    container_name: insightflow-worker
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-insightflow}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+      - ollama
+    volumes:
+      - ./backend:/app
+    command: rq worker insightflow
+
   frontend:
     build:
       context: ./frontend
-    container_name: account-dashboard-frontend
+    container_name: insightflow-frontend
     environment:
       VITE_API_BASE_URL: http://localhost:8000
     ports:
-      - "5173:5173"
+      - "${FRONTEND_PORT:-5173}:5173"
     depends_on:
       - backend
     volumes:
@@ -55,6 +65,16 @@ services:
       - /app/node_modules
     command: npm run dev -- --host 0.0.0.0 --port 5173
 
+  ollama:
+    image: ollama/ollama
+    container_name: insightflow-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:
+  ollama_data:

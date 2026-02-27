@@ -1,14 +1,14 @@
-# account-dashboard
+# InsightFlow
 
-Full-stack scaffold with:
-- Backend: FastAPI, PostgreSQL, Alembic, JWT auth
+Clean full-stack base with:
+- Backend: FastAPI, SQLAlchemy, Alembic
 - Frontend: React + TypeScript + Tailwind CSS
 - Infra: Docker Compose with PostgreSQL and Redis
 
 ## Project layout
 
 ```text
-account-dashboard/
+insightflow/
   backend/
   frontend/
   docker-compose.yml
@@ -17,7 +17,7 @@ account-dashboard/
 
 ## Quick start
 
-1. Copy `.env.example` to `.env` and adjust values if needed.
+1. Copy `.env.example` to `.env`.
 2. Backend setup:
    - `cd backend`
    - `python -m venv .venv`
@@ -34,7 +34,11 @@ account-dashboard/
 
 ## Docker
 
-Use `docker compose up --build` to run backend + frontend + postgres + redis.
+Run all services with:
+
+```bash
+docker compose up --build
+```
 
 ## Root scripts
 

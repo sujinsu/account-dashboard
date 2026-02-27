@@ -1,3 +1,1 @@
-from app.models import User
-
-__all__ = ["User"]
+from app import models  # noqa: F401

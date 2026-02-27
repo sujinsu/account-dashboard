@@ -6,6 +6,6 @@ import App from "./App";
 describe("App", () => {
   it("renders title", () => {
     render(<App />);
-    expect(screen.getByText("Account Dashboard")).toBeTruthy();
+    expect(screen.getByText("InsightFlow")).toBeTruthy();
   });
 });

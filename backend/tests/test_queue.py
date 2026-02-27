@@ -45,6 +45,9 @@ def test_enqueue_pipeline_jobs_apply_stage_timeouts(monkeypatch: pytest.MonkeyPa
 
     extract_call = queue.calls[0]
     assert extract_call[0][0] == "app.jobs.extract_job.run_extract_job"
+    assert len(extract_call[0]) == 1
+    assert extract_call[1]["args"] == (str(article_id), str(extract_job_id))
+    assert extract_call[1]["kwargs"] == {}
     assert extract_call[1]["job_timeout"] == queue_module.settings.EXTRACT_TIMEOUT_SECONDS
     assert extract_call[1]["on_failure"] is mark_job_failed_callback
     assert extract_call[1]["meta"]["article_id"] == str(article_id)
@@ -52,12 +55,18 @@ def test_enqueue_pipeline_jobs_apply_stage_timeouts(monkeypatch: pytest.MonkeyPa
 
     summarize_call = queue.calls[1]
     assert summarize_call[0][0] == "app.jobs.summarize_job.run_summarize_job"
+    assert len(summarize_call[0]) == 1
+    assert summarize_call[1]["args"] == (str(article_id), str(summarize_job_id))
     assert summarize_call[1]["job_timeout"] == queue_module.settings.SUMMARIZE_TIMEOUT_SECONDS
     assert summarize_call[1]["on_failure"] is mark_job_failed_callback
     assert summarize_call[1]["meta"]["db_job_id"] == str(summarize_job_id)
+    assert summarize_call[1]["kwargs"]["enqueue_embed"] is True
 
     embed_call = queue.calls[2]
     assert embed_call[0][0] == "app.jobs.embed_job.run_embed_job"
+    assert len(embed_call[0]) == 1
+    assert embed_call[1]["args"] == (str(article_id), str(embed_job_id))
+    assert embed_call[1]["kwargs"] == {}
     assert embed_call[1]["job_timeout"] == queue_module.settings.EMBED_TIMEOUT_SECONDS
     assert embed_call[1]["on_failure"] is mark_job_failed_callback
     assert embed_call[1]["meta"]["db_job_id"] == str(embed_job_id)

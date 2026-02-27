@@ -56,6 +56,13 @@ class SearchResultItem(BaseModel):
     status: ArticleStatus
     tldr: str | None
     score: float
+    chunk_preview: str | None = None
+    distance: float | None = None
+
+
+class ArticleChunkRead(BaseModel):
+    chunk_index: int
+    snippet: str
 
 
 class ArticleRead(BaseModel):

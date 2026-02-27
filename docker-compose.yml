@@ -25,7 +25,10 @@ services:
     container_name: insightflow-backend
     environment:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-insightflow}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      SUMMARY_LANG: ${SUMMARY_LANG:-ko}
       SUMMARY_OUTPUT_LANG: ${SUMMARY_OUTPUT_LANG:-ko}
       OLLAMA_EMBED_MAX_CHARS: ${OLLAMA_EMBED_MAX_CHARS:-6000}
       EXTRACT_TIMEOUT_SECONDS: ${EXTRACT_TIMEOUT_SECONDS:-120}
@@ -47,7 +50,10 @@ services:
     container_name: insightflow-worker
     environment:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-insightflow}
-      REDIS_URL: redis://redis:6379/0
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      SUMMARY_LANG: ${SUMMARY_LANG:-ko}
       SUMMARY_OUTPUT_LANG: ${SUMMARY_OUTPUT_LANG:-ko}
       OLLAMA_EMBED_MAX_CHARS: ${OLLAMA_EMBED_MAX_CHARS:-6000}
       EXTRACT_TIMEOUT_SECONDS: ${EXTRACT_TIMEOUT_SECONDS:-120}
@@ -58,7 +64,7 @@ services:
       - ollama
     volumes:
       - ./backend:/app
-    command: rq worker insightflow
+    command: sh scripts/start_worker.sh
 
   frontend:
     build:

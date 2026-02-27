@@ -26,17 +26,19 @@ def _build_summary_prompt(text: str, retry: bool) -> str:
         else "Return exactly one JSON object and no extra text."
     )
     language_instruction = (
-        f'Target output language is "{settings.SUMMARY_OUTPUT_LANG}". '
-        '"tldr", "key_points", "takeaways", and "glossary.definition" must be in this language. '
+        f'Target output language is "{settings.SUMMARY_LANG}". '
+        '"tldr", "key_points", and "takeaways" must be in Korean. '
+        '"glossary.definition" must be in Korean. '
         '"glossary.term" must keep the original English technical term from the source and must '
         "not be translated."
     )
     return (
-        "Summarize the article content below.\n"
+        "Summarize the article content below in a concise, study-friendly style.\n"
         f"{strict_instruction}\n"
         f"{language_instruction}\n"
-        'Use this exact schema with valid JSON types: {"tldr":string,"key_points":[string],'
-        '"takeaways":[string],"glossary":[{"term":string,"definition":string}]}\n'
+        "Return strict JSON with this exact schema and keys only:\n"
+        '{"tldr":string,"key_points":[string],"takeaways":[string],'
+        '"glossary":[{"term":string,"definition":string}]}\n'
         "Keep arrays concise.\n"
         "Article content:\n"
         f"{text[:SUMMARY_SOURCE_MAX_CHARS]}"
@@ -47,16 +49,27 @@ def _validate_summary_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("Summary payload is not a JSON object")
 
+    required_keys = {"tldr", "key_points", "takeaways", "glossary"}
+    payload_keys = set(payload.keys())
+    if payload_keys != required_keys:
+        raise ValueError(
+            "Summary payload keys must be exactly: tldr, key_points, takeaways, glossary",
+        )
+
     tldr = payload.get("tldr")
     key_points = payload.get("key_points")
     takeaways = payload.get("takeaways")
     glossary = payload.get("glossary")
 
-    if not isinstance(tldr, str):
-        raise ValueError("Summary payload.tldr must be a string")
-    if not isinstance(key_points, list) or not all(isinstance(item, str) for item in key_points):
+    if not isinstance(tldr, str) or not tldr.strip():
+        raise ValueError("Summary payload.tldr must be a non-empty string")
+    if not isinstance(key_points, list) or not all(
+        isinstance(item, str) and item.strip() for item in key_points
+    ):
         raise ValueError("Summary payload.key_points must be a list of strings")
-    if not isinstance(takeaways, list) or not all(isinstance(item, str) for item in takeaways):
+    if not isinstance(takeaways, list) or not all(
+        isinstance(item, str) and item.strip() for item in takeaways
+    ):
         raise ValueError("Summary payload.takeaways must be a list of strings")
     if not isinstance(glossary, list):
         raise ValueError("Summary payload.glossary must be a list")
@@ -64,10 +77,17 @@ def _validate_summary_payload(payload: Any) -> dict[str, Any]:
     for item in glossary:
         if not isinstance(item, dict):
             raise ValueError("Summary payload.glossary items must be objects")
+        if set(item.keys()) != {"term", "definition"}:
+            raise ValueError("Summary glossary item keys must be exactly: term, definition")
         term = item.get("term")
         definition = item.get("definition")
-        if not isinstance(term, str) or not isinstance(definition, str):
-            raise ValueError("Summary glossary item must contain string term and definition")
+        if (
+            not isinstance(term, str)
+            or not term.strip()
+            or not isinstance(definition, str)
+            or not definition.strip()
+        ):
+            raise ValueError("Summary glossary item must contain non-empty term and definition")
 
     return payload
 
@@ -92,7 +112,12 @@ def _generate_valid_summary_payload(text: str) -> dict[str, Any]:
     raise ValueError(f"Unable to generate valid summary JSON: {last_error}") from last_error
 
 
-def run_summarize_job(article_id: str, job_id: str) -> None:
+def run_summarize_job(
+    article_id: str,
+    job_id: str,
+    enqueue_embed: bool = True,
+    final_status: str | None = None,
+) -> None:
     db: Session = SessionLocal()
     parsed_article_id = uuid.UUID(article_id)
     parsed_job_id = uuid.UUID(job_id)
@@ -119,15 +144,22 @@ def run_summarize_job(article_id: str, job_id: str) -> None:
         job.error = None
         db.commit()
 
-        embed_job = create_embed_job(db, article_id=article.id)
-        try:
-            enqueue_embed_job(article.id, embed_job.id)
-        except Exception as exc:
-            embed_job.status = JobStatus.FAILED.value
-            embed_job.error = f"Failed to enqueue embed job: {exc}"[:4000]
-            article.status = ArticleStatus.FAILED.value
+        if enqueue_embed:
+            embed_job = create_embed_job(db, article_id=article.id)
+            try:
+                enqueue_embed_job(article.id, embed_job.id)
+            except Exception as exc:
+                embed_job.status = JobStatus.FAILED.value
+                embed_job.error = f"Failed to enqueue embed job: {exc}"[:4000]
+                article.status = ArticleStatus.FAILED.value
+                db.commit()
+                raise
+        else:
+            target_status = final_status or ArticleStatus.SUMMARIZED.value
+            if target_status not in {ArticleStatus.SUMMARIZED.value, ArticleStatus.EMBEDDED.value}:
+                target_status = ArticleStatus.SUMMARIZED.value
+            article.status = target_status
             db.commit()
-            raise
     except Exception as exc:
         db.rollback()
 

@@ -2,6 +2,7 @@
 
 type ArticleStatus = "new" | "extracted" | "summarized" | "embedded" | "failed";
 type SearchMode = "keyword" | "semantic" | "hybrid";
+type PipelineMode = "ingest" | "resummarize" | null;
 
 interface SummaryPayload {
   tldr?: string;
@@ -49,6 +50,7 @@ interface SearchResult {
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "";
 const POLL_INTERVAL_MS = 3_000;
 const TERMINAL_STATUSES = new Set<ArticleStatus>(["embedded", "failed"]);
+const RESUMMARIZE_TERMINAL_STATUSES = new Set<ArticleStatus>(["summarized", "embedded", "failed"]);
 
 const statusBadgeClasses: Record<ArticleStatus, string> = {
   new: "bg-slate-200 text-slate-700",
@@ -82,9 +84,23 @@ function buildApiUrl(path: string): string {
 
 async function readError(response: Response): Promise<string> {
   try {
-    const payload = (await response.json()) as { detail?: string };
+    const payload = (await response.json()) as {
+      detail?:
+        | string
+        | {
+            message?: string;
+            hint?: string;
+            error?: string;
+          };
+    };
     if (typeof payload.detail === "string" && payload.detail.length > 0) {
       return payload.detail;
+    }
+    if (payload.detail && typeof payload.detail === "object") {
+      const message = payload.detail.message ?? "Request failed";
+      const hint = payload.detail.hint ? ` (${payload.detail.hint})` : "";
+      const error = payload.detail.error ? ` [${payload.detail.error}]` : "";
+      return `${message}${hint}${error}`;
     }
   } catch {
     // Keep fallback error below.
@@ -133,6 +149,9 @@ export default function App() {
   const [selectedArticle, setSelectedArticle] = useState<ArticleDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [pipelineMode, setPipelineMode] = useState<PipelineMode>(null);
+  const [resummarizeLoading, setResummarizeLoading] = useState(false);
+  const [resummarizeMessage, setResummarizeMessage] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("hybrid");
@@ -190,6 +209,8 @@ export default function App() {
     if (!selectedArticleId) {
       setSelectedArticle(null);
       setDetailError(null);
+      setResummarizeMessage(null);
+      setPipelineMode(null);
       return;
     }
     void loadArticle(selectedArticleId);
@@ -199,7 +220,27 @@ export default function App() {
     if (!selectedArticleId) {
       return;
     }
-    if (selectedArticle && TERMINAL_STATUSES.has(selectedArticle.status)) {
+
+    const currentStatus = selectedArticle?.status;
+    const shouldStopPolling = currentStatus
+      ? pipelineMode === "ingest"
+        ? TERMINAL_STATUSES.has(currentStatus)
+        : pipelineMode === "resummarize"
+          ? RESUMMARIZE_TERMINAL_STATUSES.has(currentStatus)
+          : TERMINAL_STATUSES.has(currentStatus) || currentStatus === "summarized"
+      : false;
+
+    if (shouldStopPolling) {
+      if (pipelineMode === "resummarize" && currentStatus) {
+        if (currentStatus === "failed") {
+          setResummarizeMessage("한국어 요약 작업이 실패했습니다.");
+        } else {
+          setResummarizeMessage("한국어 요약이 완료되었습니다.");
+        }
+      }
+      if (pipelineMode !== null) {
+        setPipelineMode(null);
+      }
       return;
     }
 
@@ -211,7 +252,7 @@ export default function App() {
     return () => {
       window.clearInterval(timerId);
     };
-  }, [loadArticle, loadArticles, selectedArticle, selectedArticleId]);
+  }, [loadArticle, loadArticles, pipelineMode, selectedArticle, selectedArticleId]);
 
   const summary = selectedArticle?.summary_json ?? null;
   const keyPoints = normalizeStringList(summary?.key_points);
@@ -257,6 +298,7 @@ export default function App() {
         setIngestMessage("수집 작업을 시작했습니다.");
         setIngestUrl("");
       }
+      setPipelineMode("ingest");
 
       await Promise.all([loadArticles(true), loadArticle(payload.id)]);
     } catch (error) {
@@ -320,6 +362,31 @@ export default function App() {
       );
     } finally {
       setDeletingArticleId(null);
+    }
+  };
+
+  const handleResummarize = async () => {
+    if (!selectedArticleId) {
+      return;
+    }
+
+    setResummarizeLoading(true);
+    setResummarizeMessage(null);
+    setDetailError(null);
+
+    try {
+      await requestJson<ArticleDetail>(`/api/v1/articles/${selectedArticleId}/resummarize`, {
+        method: "POST"
+      });
+      setPipelineMode("resummarize");
+      setResummarizeMessage("한국어 요약 작업을 시작했습니다.");
+      await Promise.all([loadArticle(selectedArticleId), loadArticles(true)]);
+    } catch (error) {
+      setResummarizeMessage(
+        error instanceof Error ? error.message : "요약 재생성 요청에 실패했습니다."
+      );
+    } finally {
+      setResummarizeLoading(false);
     }
   };
 
@@ -545,6 +612,24 @@ export default function App() {
                     생성 {formatDate(selectedArticle.created_at)} | 업데이트{" "}
                     {formatDate(selectedArticle.updated_at)}
                   </p>
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleResummarize()}
+                      disabled={resummarizeLoading || pipelineMode === "resummarize"}
+                      className="rounded-lg border border-sky-300 px-3 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:text-sky-300"
+                    >
+                      {resummarizeLoading || pipelineMode === "resummarize"
+                        ? "요약 재생성 중..."
+                        : "한국어로 다시 요약"}
+                    </button>
+                  </div>
+                  {pipelineMode === "resummarize" && (
+                    <p className="text-xs text-slate-600">
+                      진행 상태: {statusLabels[selectedArticle.status]}
+                    </p>
+                  )}
+                  {resummarizeMessage && <p className="text-xs text-slate-600">{resummarizeMessage}</p>}
                 </div>
 
                 {selectedArticle.status === "failed" && selectedArticle.last_error && (

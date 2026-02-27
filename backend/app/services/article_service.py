@@ -5,6 +5,7 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app.models.article import Article, ArticleStatus
+from app.models.article_chunk import ArticleChunk
 from app.models.job import Job, JobStatus
 
 
@@ -40,6 +41,15 @@ def list_articles(
 
 def get_article(db: Session, article_id: uuid.UUID) -> Article | None:
     return db.query(Article).filter(Article.id == article_id).first()
+
+
+def list_article_chunks(db: Session, article_id: uuid.UUID) -> list[ArticleChunk]:
+    return (
+        db.query(ArticleChunk)
+        .filter(ArticleChunk.article_id == article_id)
+        .order_by(ArticleChunk.chunk_index.asc())
+        .all()
+    )
 
 
 def update_article_status(db: Session, article: Article, status: ArticleStatus) -> Article:
@@ -91,3 +101,10 @@ def extract_tldr(summary_json: dict[str, Any] | None) -> str | None:
         return None
     tldr = summary_json.get("tldr")
     return tldr if isinstance(tldr, str) else None
+
+
+def build_chunk_snippet(text: str, max_chars: int = 200) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= max_chars:
+        return compact
+    return f"{compact[:max_chars].rstrip()}..."

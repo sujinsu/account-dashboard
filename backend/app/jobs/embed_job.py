@@ -6,28 +6,12 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.article import Article, ArticleStatus
+from app.models.article_chunk import ArticleChunk
 from app.models.job import Job, JobStatus
 from app.services.llm_service import generate_embedding
+from app.services.chunk_service import chunk_text
 
-EMBED_HEAD_CHARS = 4000
-EMBED_TAIL_CHARS = 2000
 logger = logging.getLogger("rq.worker")
-
-
-def _prepare_embed_text(text: str) -> str:
-    max_chars = settings.OLLAMA_EMBED_MAX_CHARS
-    if max_chars <= 0:
-        return text
-    if len(text) <= max_chars:
-        return text
-
-    head_chars = min(EMBED_HEAD_CHARS, max_chars)
-    tail_budget = max_chars - head_chars
-    if tail_budget <= 0:
-        return text[:max_chars]
-
-    tail_chars = min(EMBED_TAIL_CHARS, tail_budget)
-    return text[:head_chars] + text[-tail_chars:]
 
 
 def run_embed_job(article_id: str, job_id: str) -> None:
@@ -49,26 +33,45 @@ def run_embed_job(article_id: str, job_id: str) -> None:
         job.error = None
         db.commit()
 
-        embed_text = _prepare_embed_text(article.extracted_text)
-        if len(embed_text) != len(article.extracted_text):
-            logger.info(
-                "Embedding input truncated (original_len=%s, truncated_len=%s, max_chars=%s)",
-                len(article.extracted_text),
-                len(embed_text),
-                settings.OLLAMA_EMBED_MAX_CHARS,
-            )
-
-        embedding = generate_embedding(
-            model_name=settings.OLLAMA_EMBED_MODEL,
-            text=embed_text,
+        deleted_chunks = (
+            db.query(ArticleChunk)
+            .filter(ArticleChunk.article_id == article.id)
+            .delete(synchronize_session=False)
         )
-        if len(embedding) != settings.ARTICLE_EMBEDDING_DIMENSION:
-            raise ValueError(
-                f"Unexpected embedding length {len(embedding)}; expected "
-                f"{settings.ARTICLE_EMBEDDING_DIMENSION}"
+        if deleted_chunks > 0:
+            logger.info("Deleted %s existing chunks for article %s", deleted_chunks, article.id)
+        db.commit()
+
+        chunks = chunk_text(article.extracted_text)
+        if not chunks:
+            raise ValueError("No chunks generated from extracted text")
+        logger.info("Embedding %s chunks for article %s", len(chunks), article.id)
+
+        for chunk_index, chunk in enumerate(chunks):
+            try:
+                embedding = generate_embedding(
+                    model_name=settings.OLLAMA_EMBED_MODEL,
+                    text=chunk,
+                )
+            except Exception as exc:
+                raise ValueError(f"Chunk {chunk_index} embedding failed: {exc}") from exc
+
+            if len(embedding) != settings.ARTICLE_EMBEDDING_DIMENSION:
+                raise ValueError(
+                    f"Chunk {chunk_index} has embedding length {len(embedding)}; expected "
+                    f"{settings.ARTICLE_EMBEDDING_DIMENSION}",
+                )
+
+            db.add(
+                ArticleChunk(
+                    article_id=article.id,
+                    chunk_index=chunk_index,
+                    text=chunk,
+                    embedding=embedding,
+                )
             )
 
-        article.embedding = embedding
+        article.embedding = None
         article.status = ArticleStatus.EMBEDDED.value
         job.status = JobStatus.DONE.value
         job.error = None

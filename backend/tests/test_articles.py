@@ -12,6 +12,7 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models.article import Article, ArticleStatus
+from app.models.article_chunk import ArticleChunk
 from app.models.job import Job, JobStatus
 
 
@@ -71,6 +72,27 @@ def test_create_article_returns_existing_payload_for_duplicate_url(client: TestC
     assert second_payload["id"] == first_payload["id"]
     assert second_payload["existing"] is True
     assert second_payload["status"] == first_payload["status"]
+
+
+def test_create_article_enqueue_failure_returns_helpful_503(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_enqueue_failure(_article_id, _job_id):
+        raise RuntimeError("Failed to enqueue job to Redis at redis:6379: Connection refused")
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.articles.enqueue_extract_job",
+        raise_enqueue_failure,
+    )
+
+    response = client.post("/api/v1/articles", json={"url": "https://example.com/enqueue-fail"})
+    assert response.status_code == 503
+    payload = response.json()
+    detail = payload["detail"]
+    assert detail["message"] == "Article created but extraction job enqueue failed"
+    assert "redis:6379" in detail["hint"]
+    assert "Redis" in detail["error"]
 
 
 def test_list_articles_newest_first(client: TestClient) -> None:
@@ -159,12 +181,27 @@ def test_search_modes(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> No
         first_article.title = "Graph Neural Networks"
         first_article.extracted_text = "A practical guide to graph representation learning."
         first_article.summary_json = {"tldr": "Graph ML primer."}
-        first_article.embedding = [0.0] * 768
 
         second_article.title = "Kitchen Basics"
         second_article.extracted_text = "How to bake sourdough bread at home."
         second_article.summary_json = {"tldr": "Baking tips."}
-        second_article.embedding = [1.0] * 768
+
+        db.add_all(
+            [
+                ArticleChunk(
+                    article_id=first_article.id,
+                    chunk_index=0,
+                    text="Graph representation learning with neural networks",
+                    embedding=[0.0] * 768,
+                ),
+                ArticleChunk(
+                    article_id=second_article.id,
+                    chunk_index=0,
+                    text="Baking sourdough bread at home",
+                    embedding=[1.0] * 768,
+                ),
+            ]
+        )
         db.commit()
 
     monkeypatch.setattr(
@@ -220,10 +257,13 @@ def test_resummarize_article(client: TestClient, monkeypatch: pytest.MonkeyPatch
         article.status = ArticleStatus.EMBEDDED.value
         db.commit()
 
-    monkeypatch.setattr(
-        "app.api.v1.endpoints.articles.enqueue_summarize_job",
-        lambda _article_id, _job_id: "mock-rq-summarize-job-id",
-    )
+    enqueue_kwargs: dict[str, object] = {}
+
+    def fake_enqueue(_article_id, _job_id, **kwargs):
+        enqueue_kwargs.update(kwargs)
+        return "mock-rq-summarize-job-id"
+
+    monkeypatch.setattr("app.api.v1.endpoints.articles.enqueue_summarize_job", fake_enqueue)
 
     response = client.post(f"/api/v1/articles/{article_id}/resummarize")
     assert response.status_code == 202
@@ -236,6 +276,38 @@ def test_resummarize_article(client: TestClient, monkeypatch: pytest.MonkeyPatch
     assert len(jobs_payload) == 2
     assert jobs_payload[-1]["type"] == "summarize"
     assert jobs_payload[-1]["status"] == "queued"
+    assert enqueue_kwargs["enqueue_embed"] is False
+    assert enqueue_kwargs["final_status"] == "embedded"
+
+
+def test_resummarize_enqueue_failure_returns_helpful_503(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_response = client.post("/api/v1/articles", json={"url": "https://example.com/re-sum-fail"})
+    assert create_response.status_code == 201
+    article_id = UUID(create_response.json()["id"])
+
+    session_factory = app.state.testing_session_local
+    with session_factory() as db:
+        article = db.query(Article).filter(Article.id == article_id).first()
+        assert article is not None
+        article.extracted_text = "Extracted text for enqueue failure test."
+        article.status = ArticleStatus.SUMMARIZED.value
+        db.commit()
+
+    def raise_enqueue_failure(_article_id, _job_id, **_kwargs):
+        raise RuntimeError("Failed to enqueue job to Redis at redis:6379: Connection refused")
+
+    monkeypatch.setattr("app.api.v1.endpoints.articles.enqueue_summarize_job", raise_enqueue_failure)
+
+    response = client.post(f"/api/v1/articles/{article_id}/resummarize")
+    assert response.status_code == 503
+    payload = response.json()
+    detail = payload["detail"]
+    assert detail["message"] == "Resummarize enqueue failed"
+    assert "redis:6379" in detail["hint"]
+    assert "Redis" in detail["error"]
 
 
 def test_resummarize_requires_extracted_text(client: TestClient) -> None:
@@ -245,3 +317,37 @@ def test_resummarize_requires_extracted_text(client: TestClient) -> None:
 
     response = client.post(f"/api/v1/articles/{article_id}/resummarize")
     assert response.status_code == 409
+
+
+def test_list_article_chunks(client: TestClient) -> None:
+    create_response = client.post("/api/v1/articles", json={"url": "https://example.com/chunks"})
+    assert create_response.status_code == 201
+    article_id = UUID(create_response.json()["id"])
+
+    session_factory = app.state.testing_session_local
+    with session_factory() as db:
+        db.add_all(
+            [
+                ArticleChunk(
+                    article_id=article_id,
+                    chunk_index=0,
+                    text="First chunk sentence " * 20,
+                    embedding=[0.0] * 768,
+                ),
+                ArticleChunk(
+                    article_id=article_id,
+                    chunk_index=1,
+                    text="Second chunk sentence " * 20,
+                    embedding=[0.1] * 768,
+                ),
+            ]
+        )
+        db.commit()
+
+    response = client.get(f"/api/v1/articles/{article_id}/chunks")
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload) == 2
+    assert payload[0]["chunk_index"] == 0
+    assert payload[1]["chunk_index"] == 1
+    assert isinstance(payload[0]["snippet"], str)

@@ -7,28 +7,30 @@ from sqlalchemy.pool import StaticPool
 
 from app import models  # noqa: F401
 from app.db.base import Base
-from app.jobs.embed_job import _prepare_embed_text, run_embed_job
+from app.jobs.embed_job import run_embed_job
 from app.models.article import Article, ArticleStatus
+from app.models.article_chunk import ArticleChunk
 from app.models.job import Job, JobStatus, JobType
+from app.services.chunk_service import chunk_text
 
 
-def test_prepare_embed_text_keeps_short_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.jobs.embed_job.settings.OLLAMA_EMBED_MAX_CHARS", 6000)
-    text = "short text"
-    assert _prepare_embed_text(text) == text
+def test_chunk_text_builds_overlapping_chunks() -> None:
+    text = "\n\n".join(
+        [
+            "Paragraph one " * 260,
+            "Paragraph two " * 260,
+            "Paragraph three " * 260,
+        ]
+    )
+    chunks = chunk_text(text)
+    assert len(chunks) >= 2
+    overlap_seed = chunks[0][-300:].strip()
+    assert overlap_seed[:120] in chunks[1]
 
 
-def test_prepare_embed_text_keeps_intro_and_conclusion(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.jobs.embed_job.settings.OLLAMA_EMBED_MAX_CHARS", 6000)
-    text = ("A" * 4000) + ("B" * 3000) + ("C" * 2000)
-    prepared = _prepare_embed_text(text)
-
-    assert len(prepared) == 6000
-    assert prepared.startswith("A" * 4000)
-    assert prepared.endswith("C" * 2000)
-
-
-def test_run_embed_job_sets_embedded_status(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_embed_job_creates_chunks_and_marks_embedded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -38,25 +40,44 @@ def test_run_embed_job_sets_embedded_status(monkeypatch: pytest.MonkeyPatch) -> 
     Base.metadata.create_all(bind=engine)
 
     monkeypatch.setattr("app.jobs.embed_job.SessionLocal", session_local)
-    monkeypatch.setattr("app.jobs.embed_job.settings.OLLAMA_EMBED_MAX_CHARS", 6000)
 
-    captured_text: dict[str, str] = {}
+    captured_chunk_texts: list[str] = []
 
     def fake_generate_embedding(model_name: str, text: str) -> list[float]:
-        captured_text["value"] = text
+        captured_chunk_texts.append(text)
         return [0.1] * 768
 
     monkeypatch.setattr("app.jobs.embed_job.generate_embedding", fake_generate_embedding)
 
+    extracted_text = "\n\n".join(
+        [
+            "A" * 1800,
+            "B" * 1800,
+            "C" * 1800,
+            "D" * 1800,
+            "E" * 1800,
+            "F" * 1800,
+        ]
+    )
+
     with session_local() as db:
         article = Article(
             url=f"https://example.com/{uuid.uuid4()}",
-            extracted_text=("A" * 4000) + ("B" * 5000) + ("C" * 2000),
+            extracted_text=extracted_text,
             status=ArticleStatus.SUMMARIZED.value,
         )
         db.add(article)
         db.commit()
         db.refresh(article)
+
+        stale_chunk = ArticleChunk(
+            article_id=article.id,
+            chunk_index=0,
+            text="stale chunk",
+            embedding=[0.5] * 768,
+        )
+        db.add(stale_chunk)
+        db.commit()
 
         job = Job(
             type=JobType.EMBED.value,
@@ -72,19 +93,22 @@ def test_run_embed_job_sets_embedded_status(monkeypatch: pytest.MonkeyPatch) -> 
         db.expire_all()
         updated_article = db.query(Article).filter(Article.id == article.id).first()
         updated_job = db.query(Job).filter(Job.id == job.id).first()
+        chunks = (
+            db.query(ArticleChunk)
+            .filter(ArticleChunk.article_id == article.id)
+            .order_by(ArticleChunk.chunk_index.asc())
+            .all()
+        )
 
         assert updated_article is not None
         assert updated_job is not None
         assert updated_article.status == ArticleStatus.EMBEDDED.value
-        assert isinstance(updated_article.embedding, list)
-        assert len(updated_article.embedding) == 768
         assert updated_job.status == JobStatus.DONE.value
         assert updated_job.error is None
+        assert len(chunks) >= 2
+        assert [chunk.chunk_index for chunk in chunks] == list(range(len(chunks)))
+        assert all(len(chunk.embedding) == 768 for chunk in chunks)
+        assert all(chunk.text != "stale chunk" for chunk in chunks)
 
-    truncated = captured_text.get("value")
-    assert truncated is not None
-    assert len(truncated) == 6000
-    assert truncated.startswith("A" * 4000)
-    assert truncated.endswith("C" * 2000)
-
+    assert len(captured_chunk_texts) >= 2
     Base.metadata.drop_all(bind=engine)

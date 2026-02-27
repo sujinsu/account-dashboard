@@ -12,6 +12,7 @@ from sqlalchemy.types import JSON, Uuid
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.article_chunk import ArticleChunk
     from app.models.job import Job
 
 
@@ -64,3 +65,7 @@ class Article(Base):
     )
 
     jobs: Mapped[list["Job"]] = relationship(back_populates="article", cascade="all, delete-orphan")
+    chunks: Mapped[list["ArticleChunk"]] = relationship(
+        back_populates="article",
+        cascade="all, delete-orphan",
+    )

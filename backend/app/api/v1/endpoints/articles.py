@@ -1,15 +1,18 @@
 import uuid
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.queue import enqueue_extract_job, enqueue_summarize_job
 from app.db.session import get_db
 from app.models.article import ArticleStatus
 from app.models.job import JobStatus
 from app.schemas.article import (
+    ArticleChunkRead,
     ArticleCreate,
     ArticleDetailRead,
     ArticleListItem,
@@ -18,12 +21,14 @@ from app.schemas.article import (
 )
 from app.schemas.job import JobRead
 from app.services.article_service import (
+    build_chunk_snippet,
     create_article,
     delete_article,
     get_article,
     get_article_by_url,
     get_article_last_failed_error,
     get_article_tldr,
+    list_article_chunks,
     list_articles,
     update_article_status,
 )
@@ -31,6 +36,7 @@ from app.services.job_service import create_extract_job, create_summarize_job, l
 
 router = APIRouter(prefix="/articles", tags=["articles"])
 DBSession = Annotated[Session, Depends(get_db)]
+logger = logging.getLogger(__name__)
 
 
 @router.post("", response_model=ArticleUpsertResponse, status_code=status.HTTP_201_CREATED)
@@ -75,6 +81,13 @@ def create_article_endpoint(
     try:
         enqueue_extract_job(article.id, job.id)
     except Exception as exc:
+        logger.exception(
+            "Failed to enqueue extract job: article_id=%s db_job_id=%s redis_host=%s redis_port=%s",
+            article.id,
+            job.id,
+            settings.REDIS_HOST,
+            settings.REDIS_PORT,
+        )
         job.status = JobStatus.FAILED.value
         job.error = f"Failed to enqueue extract job: {exc}"
         article.status = ArticleStatus.FAILED.value
@@ -82,7 +95,11 @@ def create_article_endpoint(
         db.refresh(article)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Article created but extraction job enqueue failed",
+            detail={
+                "message": "Article created but extraction job enqueue failed",
+                "hint": "Verify Redis connectivity from backend to redis:6379 and worker queue settings.",
+                "error": str(exc)[:500],
+            },
         ) from exc
 
     db.refresh(article)
@@ -141,6 +158,22 @@ def list_article_jobs_endpoint(article_id: uuid.UUID, db: DBSession) -> list[Job
     return list_article_jobs(db, article_id=article.id)
 
 
+@router.get("/{article_id}/chunks", response_model=list[ArticleChunkRead])
+def list_article_chunks_endpoint(article_id: uuid.UUID, db: DBSession) -> list[ArticleChunkRead]:
+    article = get_article(db, article_id)
+    if not article:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Article not found")
+
+    chunks = list_article_chunks(db, article_id=article.id)
+    return [
+        ArticleChunkRead(
+            chunk_index=chunk.chunk_index,
+            snippet=build_chunk_snippet(chunk.text),
+        )
+        for chunk in chunks
+    ]
+
+
 @router.patch("/{article_id}", response_model=ArticleDetailRead)
 def patch_article_endpoint(
     article_id: uuid.UUID,
@@ -183,10 +216,28 @@ def resummarize_article_endpoint(article_id: uuid.UUID, db: DBSession) -> Articl
             detail="Cannot summarize article without extracted text",
         )
 
+    final_status = (
+        ArticleStatus.EMBEDDED.value
+        if article.status == ArticleStatus.EMBEDDED.value
+        else ArticleStatus.SUMMARIZED.value
+    )
+
     job = create_summarize_job(db, article_id=article.id)
     try:
-        enqueue_summarize_job(article.id, job.id)
+        enqueue_summarize_job(
+            article.id,
+            job.id,
+            enqueue_embed=False,
+            final_status=final_status,
+        )
     except Exception as exc:
+        logger.exception(
+            "Failed to enqueue resummarize job: article_id=%s db_job_id=%s redis_host=%s redis_port=%s",
+            article.id,
+            job.id,
+            settings.REDIS_HOST,
+            settings.REDIS_PORT,
+        )
         job.status = JobStatus.FAILED.value
         job.error = f"Failed to enqueue summarize job: {exc}"[:4000]
         article.status = ArticleStatus.FAILED.value
@@ -194,7 +245,11 @@ def resummarize_article_endpoint(article_id: uuid.UUID, db: DBSession) -> Articl
         db.refresh(article)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Resummarize enqueue failed",
+            detail={
+                "message": "Resummarize enqueue failed",
+                "hint": "Verify Redis connectivity from backend to redis:6379 and worker queue settings.",
+                "error": str(exc)[:500],
+            },
         ) from exc
 
     article.status = ArticleStatus.EXTRACTED.value

@@ -1,4 +1,5 @@
 from app.schemas.article import (
+    ArticleChunkRead,
     ArticleCreate,
     ArticleDetailRead,
     ArticleListItem,
@@ -12,6 +13,7 @@ from app.schemas.job import JobRead
 
 __all__ = [
     "ArticleCreate",
+    "ArticleChunkRead",
     "ArticleDetailRead",
     "ArticleListItem",
     "ArticleRead",

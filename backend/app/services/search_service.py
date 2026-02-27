@@ -1,12 +1,15 @@
 import math
+import uuid
+from typing import Any
 
 from sqlalchemy import case, desc, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.article import Article
+from app.models.article_chunk import ArticleChunk
 from app.schemas.article import SearchMode, SearchResultItem
-from app.services.article_service import extract_tldr, keyword_score_from_text
+from app.services.article_service import build_chunk_snippet, extract_tldr, keyword_score_from_text
 from app.services.llm_service import generate_embedding
 
 
@@ -26,13 +29,21 @@ def _distance(a: list[float], b: list[float]) -> float:
     return math.sqrt(sum((left - right) ** 2 for left, right in zip(a, b, strict=True)))
 
 
-def _build_result(article: Article, score: float) -> SearchResultItem:
+def _build_result(
+    article: Article,
+    *,
+    score: float,
+    chunk_text: str | None = None,
+    distance: float | None = None,
+) -> SearchResultItem:
     return SearchResultItem(
         id=article.id,
         url=article.url,
         status=article.status,
         tldr=extract_tldr(article.summary_json),
         score=score,
+        chunk_preview=build_chunk_snippet(chunk_text) if chunk_text else None,
+        distance=distance,
     )
 
 
@@ -47,29 +58,36 @@ def _search_python_fallback(
     articles = db.query(Article).order_by(desc(Article.created_at)).all()
     normalized_query = query_text.strip().lower()
 
-    query_embedding: list[float] | None = None
+    best_chunks: dict[uuid.UUID, tuple[float, float, str]] = {}
     if mode in {SearchMode.SEMANTIC, SearchMode.HYBRID}:
         query_embedding = generate_embedding(settings.OLLAMA_EMBED_MODEL, query_text)
+        for chunk in db.query(ArticleChunk).all():
+            chunk_embedding = _coerce_embedding(chunk.embedding, len(query_embedding))
+            if chunk_embedding is None:
+                continue
+            distance = _distance(chunk_embedding, query_embedding)
+            similarity = _similarity_from_distance(distance)
+            existing = best_chunks.get(chunk.article_id)
+            if existing is None or distance < existing[0]:
+                best_chunks[chunk.article_id] = (distance, similarity, chunk.text)
 
-    scored_rows: list[tuple[Article, float]] = []
+    scored_rows: list[tuple[Article, float, str | None, float | None]] = []
     for article in articles:
         keyword_score = keyword_score_from_text(
             query=normalized_query,
             title=article.title,
             extracted_text=article.extracted_text,
         )
-        semantic_score = 0.0
-
-        if query_embedding is not None:
-            article_embedding = _coerce_embedding(article.embedding, len(query_embedding))
-            if article_embedding is not None:
-                semantic_score = _similarity_from_distance(
-                    _distance(article_embedding, query_embedding),
-                )
+        best_chunk = best_chunks.get(article.id)
+        semantic_score = best_chunk[1] if best_chunk else 0.0
+        distance = best_chunk[0] if best_chunk else None
+        chunk_text = best_chunk[2] if best_chunk else None
 
         if mode == SearchMode.KEYWORD and keyword_score == 0.0:
             continue
-        if mode == SearchMode.SEMANTIC and semantic_score == 0.0:
+        if mode == SearchMode.SEMANTIC and best_chunk is None:
+            continue
+        if mode == SearchMode.HYBRID and keyword_score == 0.0 and best_chunk is None:
             continue
 
         if mode == SearchMode.KEYWORD:
@@ -81,11 +99,47 @@ def _search_python_fallback(
 
         if score == 0.0:
             continue
-        scored_rows.append((article, score))
+        scored_rows.append((article, score, chunk_text, distance))
 
-    scored_rows.sort(key=lambda row: row[1], reverse=True)
+    scored_rows.sort(key=lambda row: (row[1], row[0].created_at), reverse=True)
     sliced_rows = scored_rows[offset : offset + limit]
-    return [_build_result(article, score) for article, score in sliced_rows]
+    return [
+        _build_result(
+            article,
+            score=score,
+            chunk_text=chunk_text,
+            distance=distance,
+        )
+        for article, score, chunk_text, distance in sliced_rows
+    ]
+
+
+def _best_chunks_subquery(db: Session, query_embedding: list[float]) -> Any:
+    distance_expr = ArticleChunk.embedding.l2_distance(query_embedding)
+    ranked_chunks = (
+        db.query(
+            ArticleChunk.article_id.label("article_id"),
+            ArticleChunk.text.label("chunk_text"),
+            distance_expr.label("distance"),
+            func.row_number()
+            .over(
+                partition_by=ArticleChunk.article_id,
+                order_by=distance_expr.asc(),
+            )
+            .label("rn"),
+        )
+        .filter(ArticleChunk.embedding.isnot(None))
+        .subquery()
+    )
+    return (
+        db.query(
+            ranked_chunks.c.article_id.label("article_id"),
+            ranked_chunks.c.chunk_text.label("chunk_text"),
+            ranked_chunks.c.distance.label("distance"),
+        )
+        .filter(ranked_chunks.c.rn == 1)
+        .subquery()
+    )
 
 
 def _search_postgres(
@@ -113,7 +167,13 @@ def _search_postgres(
             .limit(limit)
             .all()
         )
-        return [_build_result(article, float(score)) for article, score in rows]
+        return [
+            _build_result(
+                article,
+                score=float(score),
+            )
+            for article, score in rows
+        ]
 
     query_embedding = generate_embedding(settings.OLLAMA_EMBED_MODEL, query_text)
     if len(query_embedding) != settings.ARTICLE_EMBEDDING_DIMENSION:
@@ -121,37 +181,55 @@ def _search_postgres(
             f"Unexpected query embedding length {len(query_embedding)}; expected "
             f"{settings.ARTICLE_EMBEDDING_DIMENSION}",
         )
-
-    distance_expr = Article.embedding.l2_distance(query_embedding)
-    semantic_score_expr = (
-        case(
-            (Article.embedding.isnot(None), 1.0 / (1.0 + distance_expr)),
-            else_=0.0,
-        )
-    )
+    best_chunks = _best_chunks_subquery(db, query_embedding)
 
     if mode == SearchMode.SEMANTIC:
-        score_expr = semantic_score_expr.label("score")
+        score_expr = (1.0 / (1.0 + best_chunks.c.distance)).label("score")
         rows = (
-            db.query(Article, score_expr)
-            .filter(Article.embedding.isnot(None))
-            .order_by(distance_expr.asc(), desc(Article.created_at))
+            db.query(Article, best_chunks.c.chunk_text, best_chunks.c.distance, score_expr)
+            .join(best_chunks, best_chunks.c.article_id == Article.id)
+            .order_by(best_chunks.c.distance.asc(), desc(Article.created_at))
             .offset(offset)
             .limit(limit)
             .all()
         )
-        return [_build_result(article, float(score)) for article, score in rows]
+        return [
+            _build_result(
+                article,
+                score=float(score),
+                chunk_text=chunk_text,
+                distance=float(distance),
+            )
+            for article, chunk_text, distance, score in rows
+        ]
 
+    semantic_score_expr = case(
+        (best_chunks.c.distance.isnot(None), 1.0 / (1.0 + best_chunks.c.distance)),
+        else_=0.0,
+    )
     score_expr = (keyword_score_expr + semantic_score_expr).label("score")
     rows = (
-        db.query(Article, score_expr)
-        .filter(or_(title_match_expr, body_match_expr, Article.embedding.isnot(None)))
-        .order_by(desc(score_expr), desc(Article.created_at))
+        db.query(Article, best_chunks.c.chunk_text, best_chunks.c.distance, score_expr)
+        .outerjoin(best_chunks, best_chunks.c.article_id == Article.id)
+        .filter(or_(title_match_expr, body_match_expr, best_chunks.c.article_id.isnot(None)))
+        .order_by(
+            desc(score_expr),
+            best_chunks.c.distance.asc().nullslast(),
+            desc(Article.created_at),
+        )
         .offset(offset)
         .limit(limit)
         .all()
     )
-    return [_build_result(article, float(score)) for article, score in rows]
+    return [
+        _build_result(
+            article,
+            score=float(score),
+            chunk_text=chunk_text,
+            distance=float(distance) if distance is not None else None,
+        )
+        for article, chunk_text, distance, score in rows
+    ]
 
 
 def search_articles(

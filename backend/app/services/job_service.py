@@ -33,6 +33,6 @@ def list_article_jobs(db: Session, article_id: uuid.UUID) -> list[Job]:
     return (
         db.query(Job)
         .filter(Job.article_id == article_id)
-        .order_by(Job.created_at.asc())
+        .order_by(Job.created_at.asc(), Job.id.asc())
         .all()
     )

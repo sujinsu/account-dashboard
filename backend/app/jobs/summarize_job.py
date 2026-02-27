@@ -14,8 +14,8 @@ from app.services.job_service import create_embed_job
 from app.services.llm_service import generate_text
 
 SUMMARY_MAX_ATTEMPTS = 2
-SUMMARY_TIMEOUT_SECONDS = 180
 SUMMARY_SOURCE_MAX_CHARS = 12000
+SUMMARY_REQUEST_TIMEOUT_SECONDS = max(30, settings.SUMMARIZE_TIMEOUT_SECONDS - 30)
 logger = logging.getLogger("rq.worker")
 
 
@@ -25,9 +25,16 @@ def _build_summary_prompt(text: str, retry: bool) -> str:
         if retry
         else "Return exactly one JSON object and no extra text."
     )
+    language_instruction = (
+        f'Target output language is "{settings.SUMMARY_OUTPUT_LANG}". '
+        '"tldr", "key_points", "takeaways", and "glossary.definition" must be in this language. '
+        '"glossary.term" must keep the original English technical term from the source and must '
+        "not be translated."
+    )
     return (
         "Summarize the article content below.\n"
         f"{strict_instruction}\n"
+        f"{language_instruction}\n"
         'Use this exact schema with valid JSON types: {"tldr":string,"key_points":[string],'
         '"takeaways":[string],"glossary":[{"term":string,"definition":string}]}\n'
         "Keep arrays concise.\n"
@@ -73,7 +80,7 @@ def _generate_valid_summary_payload(text: str) -> dict[str, Any]:
             raw_output = generate_text(
                 model_name=settings.OLLAMA_SUMMARY_MODEL,
                 prompt=prompt,
-                timeout_seconds=SUMMARY_TIMEOUT_SECONDS,
+                timeout_seconds=SUMMARY_REQUEST_TIMEOUT_SECONDS,
             )
             parsed = json.loads(raw_output)
             return _validate_summary_payload(parsed)

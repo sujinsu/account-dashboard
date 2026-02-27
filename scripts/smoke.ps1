@@ -1,7 +1,7 @@
 param(
   [string]$Url = "https://example.com",
   [string]$ApiBase = "http://localhost:8000/api/v1",
-  [int]$MaxAttempts = 90,
+  [int]$MaxAttempts = 750,
   [int]$PollSeconds = 2
 )
 

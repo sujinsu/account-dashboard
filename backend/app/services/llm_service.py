@@ -1,3 +1,4 @@
+import logging
 from typing import Any
 
 import requests
@@ -6,6 +7,8 @@ from app.core.config import settings
 
 OLLAMA_GENERATE_URL = f"{settings.OLLAMA_BASE_URL}/api/generate"
 OLLAMA_EMBEDDINGS_URL = f"{settings.OLLAMA_BASE_URL}/api/embeddings"
+EMBED_TIMEOUT_SECONDS = 120
+logger = logging.getLogger(__name__)
 
 
 def generate_text(model_name: str, prompt: str, timeout_seconds: int = 120) -> str:
@@ -24,12 +27,22 @@ def generate_text(model_name: str, prompt: str, timeout_seconds: int = 120) -> s
     return text
 
 
-def generate_embedding(model_name: str, text: str, timeout_seconds: int = 120) -> list[float]:
+def generate_embedding(
+    model_name: str,
+    text: str,
+    timeout_seconds: int = EMBED_TIMEOUT_SECONDS,
+) -> list[float]:
     payload = {
         "model": model_name,
         "prompt": text,
     }
     response = requests.post(OLLAMA_EMBEDDINGS_URL, json=payload, timeout=timeout_seconds)
+    if not response.ok:
+        logger.error(
+            "Ollama embeddings request failed (status=%s, body=%s)",
+            response.status_code,
+            response.text[:500],
+        )
     response.raise_for_status()
 
     data: dict[str, Any] = response.json()

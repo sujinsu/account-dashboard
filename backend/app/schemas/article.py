@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,6 +14,48 @@ class ArticleCreate(BaseModel):
 
 class ArticleStatusUpdate(BaseModel):
     status: ArticleStatus
+
+
+class ArticleListItem(BaseModel):
+    id: uuid.UUID
+    url: str
+    status: ArticleStatus
+    updated_at: datetime
+    tldr: str | None
+
+
+class ArticleDetailRead(BaseModel):
+    id: uuid.UUID
+    url: str
+    status: ArticleStatus
+    summary_json: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+    tldr: str | None
+    last_error: str | None
+
+
+class ArticleUpsertResponse(BaseModel):
+    id: uuid.UUID
+    url: str
+    status: ArticleStatus
+    updated_at: datetime
+    tldr: str | None
+    existing: bool
+
+
+class SearchMode(str, Enum):
+    KEYWORD = "keyword"
+    SEMANTIC = "semantic"
+    HYBRID = "hybrid"
+
+
+class SearchResultItem(BaseModel):
+    id: uuid.UUID
+    url: str
+    status: ArticleStatus
+    tldr: str | None
+    score: float
 
 
 class ArticleRead(BaseModel):
